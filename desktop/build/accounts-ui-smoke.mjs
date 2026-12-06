@@ -108,10 +108,12 @@ try {
     }
     await page.getByRole('button', { name: '重新检测', exact: true }).click()
     await page.getByRole('button', { name: '应用设置', exact: true }).click()
+    await page.getByLabel('同时运行账号数').selectOption('2')
     await page.getByLabel('按电脑系统日期每天自动运行').check()
     await page.getByRole('button', { name: '保存设置', exact: true }).click()
     await page.getByText('设置已保存', { exact: true }).waitFor()
     assert.equal(service.settings.schedule.enabled, true)
+    assert.equal(service.settings.concurrency, 2)
     await page.getByRole('button', { name: '运行结果', exact: true }).click()
     await page.getByLabel('筛选报告账号').waitFor()
     assert.equal(await page.locator('.report-heading').count(), 2)
@@ -130,7 +132,7 @@ try {
     await page.getByRole('button', { name: '重新检测', exact: true }).click()
     await page.getByRole('tab', { name: '账户 1', exact: true }).click()
     assert.equal(await page.getByText('原有账户', { exact: true }).count(), 0)
-    service.queue = { running: true, currentId: first.id, items: [{ id: first.id, status: 'running', error: null }] }
+    service.queue = { running: true, items: [{ id: first.id, status: 'running', error: null }] }
     const queue = service.queue
     await page.getByRole('button', { name: '重新检测', exact: true }).click()
     await page.getByRole('heading', { name: '队列运行中', exact: true }).waitFor()

@@ -44,7 +44,7 @@
 
 | 功能           | 行为说明                                                           |
 | -------------- | ------------------------------------------------------------------ |
-| 多账号管理     | 账户选项卡集中登录与管理；全部已启用账户串行执行                   |
+| 多账号管理     | 账户选项卡集中登录与管理；全部已启用账户按设置的并发上限执行       |
 | 任务模式       | 执行签到、每日活动、阅读等已支持任务，仅执行任务要求的搜索         |
 | 任务＋搜索模式 | 在相同任务基础上执行普通电脑和手机搜索，额度以服务端返回的数据为准 |
 | 积分余额       | 只显示所有账户最近余额的总和；可刷新总余额，显示已读取账户数       |
@@ -594,3 +594,9 @@ without daily catch-up. Saved `config/schedule.json` overrides are restored in b
 Docker modes. After updating, rebuild and recreate the container with
 `docker compose up -d --build`. The computer's Docker service and this container
 must start automatically for startup catch-up to work.
+
+### 多账号并行
+
+- 桌面应用：在设置中选择“同时运行账号数”（1–4）并保存，再点击“运行全部”。每日自动运行也使用此上限；账号结束或启动失败后补位，每个账号独立记录结果。“停止”会停止所有运行中的账号并取消等待项。旧设置默认 1；所有并发上限统一使用同一队列，设为 1 时逐个执行。
+
+建议先用 2 个并发账号观察内存占用。并发数表示账号数；每个账号可能同时打开手机与桌面浏览器。桌面设置与命令行配置分别生效。

@@ -3,7 +3,7 @@ import { BING_APP_USER_AGENT } from '../../../constants/userAgents'
 import type { HttpRequestConfig } from '../../../util/Http'
 import { randomBytes } from 'crypto'
 import { BaseActivity } from '../BaseActivity'
-import { readingOffer } from '../../TaskPolicy'
+import { readingOffer, readWithRetry } from '../../TaskPolicy'
 
 export class ReadToEarn extends BaseActivity {
     public async doReadToEarn() {
@@ -18,16 +18,21 @@ export class ReadToEarn extends BaseActivity {
 
         const delayMin = this.bot.config.searchSettings.readDelay.min
         const delayMax = this.bot.config.searchSettings.readDelay.max
-        const startBalance = Number(this.bot.userData.currentPoints ?? 0)
-
-        this.bot.logger.info(
-            this.bot.isMobile,
-            'READ-TO-EARN',
-            `Starting Read to Earn | geo=${this.bot.userData.geoLocale} | delayRange=${delayMin}-${delayMax} | currentBalance=${startBalance}`
-        )
+        const readApp = () =>
+            readWithRetry(
+                () => this.bot.browser.func.getAppDashboardData(),
+                ms => this.bot.utils.wait(ms)
+            )
 
         try {
-            const offer = readingOffer(await this.bot.browser.func.getAppDashboardData())
+            let app = await readApp()
+            const offer = readingOffer(app)
+            const startBalance = Number.isFinite(app.response.balance) ? app.response.balance : undefined
+            this.bot.logger.info(
+                this.bot.isMobile,
+                'READ-TO-EARN',
+                `Starting Read to Earn | geo=${this.bot.userData.geoLocale} | delayRange=${delayMin}-${delayMax} | appBalance=${startBalance ?? 'unknown'}`
+            )
             if (!offer) {
                 this.bot.logger.info(
                     this.bot.isMobile,
@@ -52,6 +57,7 @@ export class ReadToEarn extends BaseActivity {
             let oldBalance = startBalance
 
             for (let i = 0; i < articleCount; ++i) {
+                const beforeRemaining = readingOffer(app)?.remaining
                 jsonData.id = randomBytes(64).toString('hex')
 
                 this.bot.logger.debug(
@@ -75,7 +81,9 @@ export class ReadToEarn extends BaseActivity {
                     data: JSON.stringify(jsonData)
                 }
 
-                const response = await this.bot.http.request<{ response?: { balance?: number } }>(request)
+                const response = await this.bot.http.request<{ code?: number; response?: { balance?: number } }>(
+                    request
+                )
 
                 this.bot.logger.debug(
                     this.bot.isMobile,
@@ -83,44 +91,58 @@ export class ReadToEarn extends BaseActivity {
                     `Received Read to Earn response | article=${i + 1}/${articleCount} | status=${response?.status ?? 'unknown'}`
                 )
 
-                const newBalance = Number(response?.data?.response?.balance ?? oldBalance)
-                const gainedPoints = newBalance - oldBalance
-
-                this.bot.logger.debug(
-                    this.bot.isMobile,
-                    'READ-TO-EARN',
-                    `Balance delta after article | article=${i + 1}/${articleCount} | previousBalance=${oldBalance} | currentBalance=${newBalance} | pointsGained=${gainedPoints}`
-                )
-
-                if (gainedPoints <= 0) {
-                    this.bot.logger.info(
+                if (
+                    response.status < 200 ||
+                    response.status >= 300 ||
+                    (response.data.code !== undefined && response.data.code !== 0)
+                ) {
+                    this.bot.logger.warn(
                         this.bot.isMobile,
                         'READ-TO-EARN',
-                        `No points gained, stopping Read to Earn | article=${i + 1}/${articleCount} | status=${response.status} | pointsGained=0 | currentBalance=${newBalance}`
+                        'Reading submission rejected; stopping without replay'
                     )
                     break
                 }
+                const balance = response.data.response?.balance
+                const newBalance = typeof balance === 'number' && Number.isFinite(balance) ? balance : undefined
+                const gainedPoints =
+                    newBalance !== undefined && oldBalance !== undefined ? newBalance - oldBalance : undefined
+                if (newBalance !== undefined) oldBalance = newBalance
+                if (gainedPoints !== undefined && gainedPoints > 0) totalGained += gainedPoints
 
-                this.bot.userData.currentPoints = newBalance
-                this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gainedPoints
-                totalGained += gainedPoints
-                articlesRead = i + 1
-                oldBalance = newBalance
-
+                // A balance can lag or decrease. Recheck this offer's progress before deciding to stop.
+                let pending
+                let advanced = false
+                for (let poll = 0; poll < 3; poll++) {
+                    if (poll > 0) await this.bot.utils.wait(1000 * poll)
+                    app = await readApp()
+                    const current = app.response.promotions.find(item => item.attributes.offerid === offer.id)
+                    const complete =
+                        current?.attributes.complete?.toLowerCase() === 'true' ||
+                        (!!current && Number(current.attributes.pointprogress) >= Number(current.attributes.pointmax))
+                    pending = readingOffer(app)
+                    advanced =
+                        complete ||
+                        (pending?.id === offer.id &&
+                            beforeRemaining !== undefined &&
+                            pending.remaining < beforeRemaining)
+                    if (advanced) break
+                }
+                if (!advanced) {
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'READ-TO-EARN',
+                        'Reading progress unconfirmed after bounded checks; stopping without replay'
+                    )
+                    break
+                }
+                articlesRead++
                 this.bot.logger.info(
                     this.bot.isMobile,
                     'READ-TO-EARN',
-                    `Read article ${i + 1}/${articleCount} | status=${response.status} | pointsGained=${gainedPoints} | currentBalance=${newBalance}`,
+                    `Read article ${i + 1}/${articleCount} | status=${response.status} | pointsGained=${gainedPoints ?? 'unknown'} | appBalance=${newBalance ?? 'unknown'} | progressConfirmed=true`,
                     'green'
                 )
-
-                this.bot.logger.debug(
-                    this.bot.isMobile,
-                    'READ-TO-EARN',
-                    `Waiting between articles | article=${i + 1}/${articleCount} | delayRange=${delayMin}-${delayMax}`
-                )
-
-                const pending = readingOffer(await this.bot.browser.func.getAppDashboardData())
                 if (!pending || pending.id !== offer.id) break
 
                 if (i < articleCount - 1) {
@@ -128,7 +150,7 @@ export class ReadToEarn extends BaseActivity {
                 }
             }
 
-            const finalBalance = Number(this.bot.userData.currentPoints ?? startBalance)
+            const finalBalance = oldBalance
 
             this.bot.logger.info(
                 this.bot.isMobile,

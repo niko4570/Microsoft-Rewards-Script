@@ -856,3 +856,152 @@ test('ordinary search skips complete quotas, verifies remaining points and isola
     assert.equal(results[0].status, 'failed')
     assert.equal(results[1].status, 'completed')
 })
+
+test('URL rewards use a fresh Web baseline instead of a higher App cache', async () => {
+    const f = fixture()
+    const logs = []
+    f.bot.logger.warn = (...args) => logs.push(args.join(' '))
+    f.bot.userData.currentPoints = 9257
+    f.data.dashboard.userStatus.availablePoints = 9207
+    f.bot.nextActions = { reportActivity: 'offline' }
+    f.bot.browser.react = { routerStateTree: () => '' }
+    f.bot.browser.func.ensureOffer = async () => ({ reportable: true, points: 10, hash: 'offline' })
+    let posts = 0
+    f.bot.browser.func.reportServerAction = async () => {
+        posts++
+        return { status: 200, acknowledged: true, availablePoints: 9217 }
+    }
+    await new UrlReward(f.bot).doUrlReward(offer())
+    assert.equal(posts, 1)
+    assert.equal(f.bot.userData.currentPoints, 9217)
+    assert.equal(f.bot.userData.gainedPoints, 10)
+    assert.equal(
+        logs.some(line => line.includes('credited no points')),
+        false
+    )
+})
+
+test('task result delta uses the Web baseline even after an App cache increase', async () => {
+    const f = fixture([offer()])
+    f.bot.userData.currentPoints = 9257
+    f.data.dashboard.userStatus.availablePoints = 9207
+    f.bot.activities.doUrlReward = async item => {
+        item.complete = true
+        f.bot.userData.currentPoints = 9217
+    }
+    await f.runner.run(f.data, f.app)
+    assert.equal(f.runner.report.tasks.find(task => task.id === 'offer').pointsGained, 10)
+})
+
+function readingFixture() {
+    const f = fixture()
+    f.bot.config.tasksOnly = true
+    f.bot.config.searchSettings = { readDelay: { min: 0, max: 0 } }
+    f.bot.userData.currentPoints = 9257
+    const state = { progress: 0, reads: 0, posts: 0, waits: 0 }
+    f.bot.utils.wait = async () => {
+        state.waits++
+    }
+    f.bot.browser.func.getAppDashboardData = async () => {
+        state.reads++
+        return {
+            response: {
+                balance: 9242,
+                promotions: [
+                    {
+                        attributes: {
+                            type: 'msnreadearn',
+                            offerid: 'CN_read',
+                            pointmax: '6',
+                            pointprogress: String(state.progress)
+                        }
+                    }
+                ]
+            }
+        }
+    }
+    return { ...f, state }
+}
+
+test('reading continues on confirmed progress with a lower response balance or no delta', async () => {
+    for (const balance of [9245, 9242, 9240, undefined]) {
+        const f = readingFixture()
+        f.bot.http = {
+            request: async config => {
+                assert.equal(config.retries, 0)
+                f.state.posts++
+                f.state.progress += 3
+                return { status: 200, data: { response: { balance } } }
+            }
+        }
+        await new ReadToEarn(f.bot).doReadToEarn()
+        assert.equal(f.state.posts, 2)
+        assert.equal(f.state.progress, 6)
+        assert.equal(f.bot.userData.currentPoints, 9257, 'App balance must not overwrite shared Web cache')
+    }
+})
+
+test('reading waits for delayed progress without replaying an unknown submission', async () => {
+    const f = readingFixture()
+    const get = f.bot.browser.func.getAppDashboardData
+    f.bot.browser.func.getAppDashboardData = async () => {
+        if (f.state.posts && f.state.reads >= 2) f.state.progress = 6
+        return get()
+    }
+    f.bot.http = {
+        request: async () => {
+            f.state.posts++
+            return { status: 200, data: { response: { balance: 9245 } } }
+        }
+    }
+    await new ReadToEarn(f.bot).doReadToEarn()
+    assert.equal(f.state.posts, 1)
+    assert.equal(f.state.reads, 3)
+})
+
+test('reading with a positive balance but no progress stops after bounded reads', async () => {
+    const f = readingFixture()
+    f.bot.http = {
+        request: async () => {
+            f.state.posts++
+            return { status: 200, data: { response: { balance: 9299 } } }
+        }
+    }
+    await new ReadToEarn(f.bot).doReadToEarn()
+    assert.equal(f.state.posts, 1)
+    assert.equal(f.state.reads, 4)
+    assert.equal(f.bot.userData.currentPoints, 9257)
+})
+
+test('rejected or uncertain reading submissions never trigger another POST', async () => {
+    for (const response of [null, { status: 503, data: {} }, { status: 200, data: { code: 5 } }]) {
+        const f = readingFixture()
+        f.bot.http = {
+            request: async () => {
+                f.state.posts++
+                if (!response) throw new Error('uncertain transport')
+                return response
+            }
+        }
+        await new ReadToEarn(f.bot).doReadToEarn()
+        assert.equal(f.state.posts, 1)
+        assert.equal(f.state.reads, 1)
+    }
+})
+
+test('an unavailable Web baseline prevents URL submission instead of using the App cache', async () => {
+    const f = fixture()
+    f.bot.config.tasksOnly = true
+    f.bot.nextActions = { reportActivity: 'offline' }
+    f.bot.browser.func.ensureOffer = async () => ({ reportable: true, points: 10, hash: 'offline' })
+    f.bot.browser.func.getCurrentPoints = async () => {
+        throw new Error('Web balance unavailable')
+    }
+    let posts = 0
+    f.bot.browser.func.reportServerAction = async () => {
+        posts++
+        throw new Error('must not submit')
+    }
+    await new UrlReward(f.bot).doUrlReward(offer())
+    assert.equal(posts, 0)
+})

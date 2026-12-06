@@ -56,6 +56,7 @@ export function backendEnvironment({
         ACCOUNT_1_SAVE_FINGERPRINT_MOBILE: 'true',
         ACCOUNT_1_SAVE_FINGERPRINT_DESKTOP: 'true',
         CONFIG_TASKS_ONLY: 'true',
+        CONFIG_CLUSTERS: '1',
         FORCE_HEADLESS: '1',
         CONFIG_WORKER_DESKTOP_SEARCH: String(settings.mode === 'tasks-search'),
         CONFIG_WORKER_MOBILE_SEARCH: String(settings.mode === 'tasks-search'),
