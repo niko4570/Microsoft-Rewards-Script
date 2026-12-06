@@ -122,6 +122,7 @@ try {
     assert.ok(Array.isArray(browserState.installed))
     const selector = page.getByLabel('任务浏览器', { exact: true })
     await selector.selectOption('chrome')
+    await page.getByLabel('同时运行账号数', { exact: true }).selectOption('2')
     await page.getByRole('button', { name: '保存设置', exact: true }).click()
     await page.getByRole('status').filter({ hasText: '设置已保存' }).waitFor()
     assert.equal(
@@ -129,6 +130,7 @@ try {
         'smoke@example.com'
     )
     assert.equal(JSON.parse(fs.readFileSync(path.join(data, 'desktop.json'), 'utf8')).browser, 'chrome')
+    assert.equal(JSON.parse(fs.readFileSync(path.join(data, 'desktop.json'), 'utf8')).concurrency, 2)
     await selector.selectOption('auto')
     await page.getByRole('button', { name: '保存设置', exact: true }).click()
     await page.getByRole('status').filter({ hasText: '设置已保存' }).waitFor()

@@ -61,6 +61,7 @@ test('Tauri Node host uses private pipes, persists settings and closes its real 
     await assert.rejects(request('constructor'), /不支持的操作/)
     const settings = {
         browser: 'auto',
+        concurrency: 2,
         mode: 'tasks',
         version: 2,
         accounts: [],

@@ -47,7 +47,6 @@ export class UrlReward extends BaseActivity {
             return
         }
 
-        const oldBalance = this.bot.userData.currentPoints
         const expectedPoints = live.points
 
         const dashboardActivityType = Number(promotion.activityType)
@@ -55,13 +54,15 @@ export class UrlReward extends BaseActivity {
             live.activityType ??
             (Number.isInteger(dashboardActivityType) && dashboardActivityType > 0 ? dashboardActivityType : 11)
 
-        this.bot.logger.info(
-            this.bot.isMobile,
-            'URL-REWARD',
-            `Starting UrlReward | offerId=${offerId} | geo=${this.bot.userData.geoLocale} | currentBalance=${oldBalance}`
-        )
-
         try {
+            // Compare two Web observations; App responses may use a different balance.
+            const oldBalance = await this.bot.browser.func.getCurrentPoints()
+            this.bot.userData.currentPoints = oldBalance
+            this.bot.logger.info(
+                this.bot.isMobile,
+                'URL-REWARD',
+                `Starting UrlReward | offerId=${offerId} | geo=${this.bot.userData.geoLocale} | currentBalance=${oldBalance}`
+            )
             const { status, acknowledged, availablePoints } = await this.bot.browser.func.reportServerAction(
                 actionId,
                 [
@@ -91,6 +92,7 @@ export class UrlReward extends BaseActivity {
 
             const newBalance = availablePoints ?? (await this.bot.browser.func.getCurrentPoints())
             const gainedPoints = newBalance - oldBalance
+            this.bot.userData.currentPoints = newBalance
 
             this.bot.logger.debug(
                 this.bot.isMobile,
@@ -99,7 +101,6 @@ export class UrlReward extends BaseActivity {
             )
 
             if (gainedPoints > 0) {
-                this.bot.userData.currentPoints = newBalance
                 this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gainedPoints
 
                 const shortfall = expectedPoints > 0 && gainedPoints < expectedPoints

@@ -15,19 +15,24 @@ const turn = () => new Promise(resolve => setImmediate(resolve))
 function fixture(t, email) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rewards-accounts-'))
     if (email) atomicJson(path.join(directory, 'desktop.json'), { ...defaults, email })
-    const backend = new EventEmitter()
-    backend.endpoint = null
     const starts = []
-    let options
     const sessions = []
-    backend.start = async () => {
-        backend.endpoint = 'fake'
-        starts.push(options.settings().email)
-    }
-    backend.close = async () => {
+    const hooks = {}
+    const backendFactory = options => {
+        const backend = new EventEmitter()
         backend.endpoint = null
+        const start = async () => {
+            backend.endpoint = 'fake'
+            starts.push(options.settings().email)
+        }
+        const request = async route => (route === '/status' ? { state: 'idle' } : {})
+        backend.start = () => (hooks.start ? hooks.start(backend, start) : start())
+        backend.close = async () => {
+            backend.endpoint = null
+        }
+        backend.request = route => (hooks.request ? hooks.request(route, request) : request(route))
+        return backend
     }
-    backend.request = async route => (route === '/status' ? { state: 'idle' } : {})
     const service = new DesktopService({
         executable: process.execPath,
         resourceDirectory: root,
@@ -39,10 +44,7 @@ function fixture(t, email) {
             error: null
         }),
         sessionReader: () => sessions,
-        backendFactory: value => {
-            options = value
-            return backend
-        }
+        backendFactory
     })
     t.after(async () => {
         await service.close()
@@ -56,8 +58,10 @@ function fixture(t, email) {
         )
         return account
     }
+    const current = () => [...service.parallel.active.values()][0] || service
     const finish = async (code = 0, tasks = [{ id: 'daily', title: '签到', status: 'completed' }]) => {
-        const run = service.runState.value
+        const lane = current()
+        const run = lane.runState.value
         atomicJson(path.join(directory, 'reports', `tasks-abcdef123456-${Date.now()}.json`), {
             account: run.account,
             runId: run.runId,
@@ -65,16 +69,28 @@ function fixture(t, email) {
             finishedAt: new Date().toISOString(),
             tasks
         })
-        backend.emit('status', { state: 'idle', lastExit: { code, at: new Date().toISOString() } })
-        await service.finishing
-        await turn()
-        // Drain the continuation and its asynchronous preflight.
-        await turn()
+        lane.backend.emit('status', { state: 'idle', lastExit: { code, at: new Date().toISOString() } })
+        await lane.finishing
+        for (let i = 0; i < 8; i++) await turn()
     }
-    return { directory, service, backend, sessions, starts, add, finish }
+    return {
+        directory,
+        service,
+        get backend() {
+            return current().backend
+        },
+        get current() {
+            return current()
+        },
+        hooks,
+        sessions,
+        starts,
+        add,
+        finish
+    }
 }
 
-test('three accounts execute serially, failed account does not block the next, settings stay shared', async t => {
+test('unified queue with limit one advances after failure and keeps settings shared', async t => {
     const f = fixture(t)
     for (const email of ['a@example.com', 'b@example.com', 'c@example.com']) await f.add(email)
     await f.service.startQueue()
@@ -112,7 +128,7 @@ test('missing sessions skip one account, stop cancels the rest and disabled acco
     assert.equal(f.service.queue.items[0].status, 'failed')
     assert.deepEqual(f.starts, ['b@example.com'])
     await f.service.stopRun()
-    await f.service.finishing
+    await f.current.finishing
     await turn()
     assert.equal(f.service.queue.running, false)
     assert.deepEqual(f.starts, ['b@example.com'])
@@ -217,7 +233,7 @@ test('stopping cancels the active account and all pending accounts', async t => 
     for (const email of ['a@example.com', 'b@example.com', 'c@example.com']) await f.add(email)
     await f.service.startQueue()
     await f.service.stopRun()
-    await f.service.finishing
+    await f.current.finishing
     await turn()
     assert.deepEqual(f.starts, ['a@example.com'])
     assert.deepEqual(
@@ -231,9 +247,9 @@ test('late report for a previous queue account reconciles after another account 
     const a = await f.add('a@example.com')
     await f.add('b@example.com')
     await f.service.startQueue()
-    const previous = { ...f.service.runState.value }
+    const previous = { ...f.current.runState.value }
     f.backend.emit('status', { state: 'idle', lastExit: { code: 0, at: new Date().toISOString() } })
-    await f.service.finishing
+    await f.current.finishing
     await turn()
     await turn()
     assert.deepEqual(f.starts, ['a@example.com', 'b@example.com'])
@@ -290,15 +306,13 @@ test('stop during backend startup waits for submission and cancels the pending q
     const gate = new Promise(resolve => {
         release = resolve
     })
-    const start = f.backend.start
     let stops = 0
-    const request = f.backend.request
-    f.backend.start = async () => {
+    f.hooks.start = async (_backend, start) => {
         ready()
         await gate
         await start()
     }
-    f.backend.request = async route => {
+    f.hooks.request = async (route, request) => {
         if (route === '/stop') stops++
         return request(route)
     }
@@ -308,7 +322,7 @@ test('stop during backend startup waits for submission and cancels the pending q
     release()
     await starting
     await stopping
-    await f.service.finishing
+    await f.current.finishing
     await turn()
     assert.equal(stops, 1)
     assert.deepEqual(f.starts, ['a@example.com'])
@@ -320,12 +334,11 @@ test('backend startup failure completes cleanup before the next queue account', 
     const f = fixture(t)
     await f.add('a@example.com')
     await f.add('b@example.com')
-    const start = f.backend.start
     let failed = false
-    f.backend.start = async () => {
+    f.hooks.start = async (backend, start) => {
         if (!failed) {
             failed = true
-            f.backend.emit('failure', 'test startup failure')
+            backend.emit('failure', 'test startup failure')
             throw new Error('test startup failure')
         }
         await start()
@@ -407,14 +420,14 @@ test('name-only updates persist while a queue runs without changing execution or
     const b = await f.add('b@example.com')
     await f.service.startQueue()
     const queue = f.service.queue
-    const execution = f.service.activeAccount
-    const run = f.service.runState.value
+    const execution = f.current.activeAccount
+    const run = f.current.runState.value
     const attempts = [...f.service.scheduler.attempts]
     await f.service.saveAccount({ id: a.id, name: '账户甲' })
     await f.service.saveAccount({ id: b.id, name: '账户乙' })
     assert.equal(f.service.queue, queue)
-    assert.equal(f.service.activeAccount, execution)
-    assert.equal(f.service.runState.value, run)
+    assert.equal(f.current.activeAccount, execution)
+    assert.equal(f.current.runState.value, run)
     assert.deepEqual([...f.service.scheduler.attempts], attempts)
     assert.deepEqual(f.starts, [a.email])
     assert.deepEqual(

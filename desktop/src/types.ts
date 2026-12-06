@@ -10,6 +10,7 @@ export interface Settings {
     accounts: Account[]
     mode: 'tasks' | 'tasks-search'
     browser: 'auto' | 'chrome' | 'edge'
+    concurrency: number
     schedule: { enabled: boolean }
     startOnLogin: boolean
 }

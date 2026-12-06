@@ -15,6 +15,10 @@ const availableBrowser = preference => {
     return { installed: [selected], selected, error: null }
 }
 
+// Queue runs belong to account lanes; direct single-account runs keep their own lifecycle.
+const execution = service =>
+    [...service.parallel.active.values()][0] || [...service.parallel.services.values()].at(-1) || service
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 class FakeBackend extends EventEmitter {
     constructor() {
@@ -107,7 +111,7 @@ test('manual and scheduled starts share the same gate and require both sessions'
     await assert.rejects(configureSettings(service, service.settings), /正在运行/)
     assert.equal(backend.starts, 1)
     await service.stopRun()
-    await service.finishing
+    await execution(service).finishing
     await service.startRun('手动', service.settings.accounts[0]?.id)
     assert.equal(backend.starts, 2)
 })
@@ -372,7 +376,7 @@ test('missing browsers block login, balance, manual and automatic work without r
     assert.match(service.scheduler.message, /请安装/)
     assert.equal(backend.starts, 0)
     assert.equal(service.scheduler.attempts.size, 0)
-    assert.equal(service.runState.value, null)
+    assert.equal(execution(service).runState.value, null)
     assert.equal((await service.snapshot()).state, 'sleeping')
     service.browserDetector = availableBrowser
     await service.detectBrowser()
@@ -413,7 +417,7 @@ function writeReport(
     tasks = [{ id: 'daily', title: '每日任务', status: 'completed' }],
     overrides = {}
 ) {
-    const run = service.runState.value
+    const run = execution(service).runState.value
     const report = {
         account: run.account,
         runId: run.runId,
@@ -428,7 +432,7 @@ function writeReport(
 async function finish(service, backend, code = 0) {
     backend.state = 'idle'
     backend.emit('status', { state: 'idle', lastExit: { code, at: new Date().toISOString() } })
-    await service.finishing
+    await execution(service).finishing
 }
 
 test('startup and repeated snapshots never launch API or reset scanner when today is complete', async t => {
@@ -583,11 +587,11 @@ test('two-day automation never carries today completion into tomorrow, resident 
                         state: 'idle',
                         lastExit: { code: 0, at: new Date().toISOString() }
                     })
-                    await active.finishing
+                    await execution(active).finishing
                 }
                 await active.scheduler.tick()
                 assert.equal(backend.starts, 1, 'today starts normally')
-                const todayRunId = active.runState.value.runId
+                const todayRunId = execution(active).runState.value.runId
                 await complete()
                 assert.equal((await active.snapshot()).accounts[0].automation.completedToday, true)
                 await active.scheduler.tick()
@@ -618,8 +622,8 @@ test('two-day automation never carries today completion into tomorrow, resident 
                 const starts = currentBackend.starts
                 await active.scheduler.tick()
                 assert.equal(currentBackend.starts, starts + 1, 'tomorrow starts despite yesterday completion')
-                assert.equal(active.runState.value.date, '2026-10-29')
-                assert.notEqual(active.runState.value.runId, todayRunId)
+                assert.equal(execution(active).runState.value.date, '2026-10-29')
+                assert.notEqual(execution(active).runState.value.runId, todayRunId)
                 assert.equal(
                     (await active.snapshot()).accounts[0].automation.completedToday,
                     false,
@@ -684,7 +688,7 @@ test('status received before /start returns is finalized after its response', as
         return result
     }
     await service.startRun('手动', service.settings.accounts[0]?.id)
-    await service.finishing
+    await execution(service).finishing
     assert.equal(backend.endpoint, null)
     assert.equal((await service.snapshot()).accounts[0].automation.completedToday, true)
 })
@@ -696,7 +700,7 @@ test('explicit backend check returns to sleep and API failure recycles task proc
     configure(service, backend)
     await service.startRun('手动', service.settings.accounts[0]?.id)
     backend.emit('failure', '后台已退出')
-    await service.finishing
+    await execution(service).finishing
     assert.equal(backend.endpoint, null)
     assert.match((await service.snapshot()).accounts[0].interruption, /运行中断/)
     assert.match(service.diagnosticText(), /Local date:.*[\s\S]*Timezone:/)
@@ -746,7 +750,7 @@ test('invalid persisted running records pause automation without blocking manual
             assert.equal(fs.readFileSync(path.join(dataDirectory, backups[0]), 'utf8'), original)
             await assert.rejects(service.startRun('手动', service.settings.accounts[0]?.id), /正在运行/)
             await service.stopRun()
-            await service.finishing
+            await execution(service).finishing
         })
     }
     await t.test('login reaches the browser guard and clearing data remains available', async t => {
@@ -759,7 +763,7 @@ test('invalid persisted running records pause automation without blocking manual
         })
         await assert.rejects(service.login(service.settings.accounts[0]?.id), /请安装/)
         await service.clearData()
-        assert.equal(service.runState.value, null)
+        assert.equal(execution(service).runState.value, null)
         assert.equal(service.runState.error, null)
         assert.equal((await service.snapshot()).state, 'sleeping')
     })

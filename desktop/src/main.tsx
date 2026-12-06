@@ -315,7 +315,8 @@ function App() {
                                         snapshot.queue.items.filter(i => !['pending', 'running'].includes(i.status))
                                             .length
                                     }{' '}
-                                    / {snapshot.queue.items.length} 个账号已处理
+                                    / {snapshot.queue.items.length} 个账号已处理 ·{' '}
+                                    {snapshot.queue.items.filter(i => i.status === 'running').length} 个正在运行
                                 </p>
                                 {snapshot.queue.items.map(item => (
                                     <p key={item.id}>
@@ -550,6 +551,23 @@ function App() {
                             <p className="muted">
                                 自动选择会优先使用系统默认的 Chrome 或 Edge，找不到时尝试已安装的
                                 Edge、Chrome。任务使用应用独立会话；指定浏览器不可用时，请安装或重新选择。
+                            </p>
+                            <label htmlFor="account-concurrency">同时运行账号数</label>
+                            <select
+                                id="account-concurrency"
+                                value={settings.concurrency}
+                                disabled={busy || !idle}
+                                onChange={event =>
+                                    setSettings({ ...settings, concurrency: Number(event.target.value) })
+                                }
+                            >
+                                <option value={1}>1（串行）</option>
+                                <option value={2}>2</option>
+                                <option value={3}>3</option>
+                                <option value={4}>4</option>
+                            </select>
+                            <p className="muted">
+                                适用于运行全部和每日自动运行；账号结束后自动补位。并发越高，浏览器内存占用越大。
                             </p>
                             <label className="check">
                                 <input

@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "rewards-desktop"
-version = "0.2.0"
+version = "0.6.4"
 dependencies = [
  "serde_json",
  "tauri",

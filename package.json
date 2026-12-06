@@ -31,7 +31,7 @@
         "clear-sessions": "node ./scripts/main/clearSessions.js",
         "manual-login": "node ./scripts/main/manualLogin.js",
         "open-session": "node ./scripts/main/browserSession.js -email",
-        "test:tasks": "npm run build && node --test --test-isolation=none scripts/tests/tasks.test.js scripts/tests/earn-dashboard.test.js scripts/tests/app-oauth.test.js"
+        "test:tasks": "npm run build && node --test --test-isolation=none scripts/tests/tasks.test.js scripts/tests/earn-dashboard.test.js scripts/tests/app-oauth.test.js scripts/tests/session-store.test.js"
     },
     "keywords": [
         "Bing Rewards",

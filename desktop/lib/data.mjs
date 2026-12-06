@@ -7,6 +7,7 @@ export const defaults = {
     accounts: [],
     mode: 'tasks',
     browser: 'auto',
+    concurrency: 1,
     schedule: { enabled: false },
     startOnLogin: false
 }
@@ -47,6 +48,9 @@ export function validateSettings(value) {
     if (!['tasks', 'tasks-search'].includes(mode)) throw new Error('运行模式无效')
     const browser = value.browser ?? 'auto'
     if (!['auto', 'chrome', 'edge'].includes(browser)) throw new Error('浏览器选择无效')
+    const concurrency = value.concurrency ?? 1
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4)
+        throw new Error('同时运行账号数必须是 1 到 4 的整数')
     const schedule = value.schedule
     if (!schedule || typeof schedule.enabled !== 'boolean') throw new Error('自动运行设置无效')
     if (typeof value.startOnLogin !== 'boolean') throw new Error('开机启动设置无效')
@@ -55,6 +59,7 @@ export function validateSettings(value) {
         accounts: normalized,
         mode,
         browser,
+        concurrency,
         schedule: { enabled: schedule.enabled },
         startOnLogin: value.startOnLogin
     }

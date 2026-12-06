@@ -15,6 +15,7 @@ import { newAccount } from './data.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { detectBrowsers } from './browser.mjs'
 import { prepareLogin, commitLogin } from './loginSessions.mjs'
+import { ParallelQueue } from './parallelQueue.mjs'
 
 export class DesktopService extends EventEmitter {
     constructor({
@@ -27,7 +28,9 @@ export class DesktopService extends EventEmitter {
         sessionReader,
         now = () => new Date(),
         browserDetector = detectBrowsers,
-        setAutoStart = () => {}
+        setAutoStart = () => {},
+        runState,
+        daily
     }) {
         super()
         Object.assign(this, { executable, resourceDirectory, dataDirectory, version, setAutoStart })
@@ -55,12 +58,32 @@ export class DesktopService extends EventEmitter {
         this.sessionReader =
             sessionReader || (() => listStoredSessions(resourceDirectory, 'sessions', dataDirectory).sessions)
         this.lastStatus = { state: 'idle', lastExit: null }
-        this.daily = new DailyState(path.join(dataDirectory, 'daily-state.json'))
+        this.daily = daily || new DailyState(path.join(dataDirectory, 'daily-state.json'))
         this.error = null
         this.operation = null
         this.loginChild = null
         this.stopping = false
-        this.runState = new RunState(path.join(dataDirectory, 'run-state.json'))
+        this.runState = runState || new RunState(path.join(dataDirectory, 'run-state.json'))
+        this.primaryRunState = this.runState
+        this.accountRuns = new Map()
+        this.parallel = new ParallelQueue(this)
+        this.laneOptions = {
+            executable,
+            resourceDirectory,
+            dataDirectory,
+            version,
+            backendFactory,
+            resetScanner,
+            sessionReader,
+            now,
+            browserDetector
+        }
+        if (!runState) {
+            for (const account of this.settings.accounts) {
+                const file = path.join(dataDirectory, 'run-states', `${account.id}.json`)
+                if (fs.existsSync(file)) this.accountRuns.set(account.id, new RunState(file))
+            }
+        }
         this.backend = backendFactory({
             executable,
             resourceDirectory,
@@ -96,19 +119,24 @@ export class DesktopService extends EventEmitter {
                 ),
             available: () =>
                 !this.stopping &&
+                !this.parallel.stopping &&
                 !this.operation &&
                 !this.queue?.running &&
                 !this.needsMigration &&
                 !this.loginChild &&
                 !this.finishing &&
                 this.runState.value?.status !== 'running' &&
-                !this.runState.error,
+                !this.runState.error &&
+                ![...this.accountRuns.values()].some(run => run.error),
             now,
             log: line => this.log(line)
         })
         this.review = null
         // Recover a crash between report verification and saving the daily flag.
         if (this.runState.value?.runId && this.runState.value.status !== 'running') this.recordOutcome()
+        for (const state of this.accountRuns.values()) {
+            if (state.value?.runId) this.recordOutcome(this.reports(), state.value)
+        }
     }
     get needsMigration() {
         return false // Existing internal session keys remain valid; no email migration is required.
@@ -193,6 +221,8 @@ export class DesktopService extends EventEmitter {
             delete this.accountErrors[id]
             this.settings = { ...this.settings, accounts: this.settings.accounts.filter(a => a.id !== id) }
             atomicJson(path.join(this.dataDirectory, 'desktop.json'), this.settings)
+            this.accountRuns.delete(id)
+            this.parallel.services.delete(id)
             if (this.activeAccount?.id === id) this.activeAccount = null
         })
     }
@@ -217,7 +247,7 @@ export class DesktopService extends EventEmitter {
         const result = await this.exclusive('queueing', async () => {
             await this.ensureIdle()
             if (this.needsMigration) throw new Error('请先补填原有账号邮箱')
-            const accounts = ids.map(id => this.account(id))
+            const accounts = [...new Set(ids)].map(id => this.account(id))
             if (!accounts.length) throw new Error('请先添加并启用账号')
             this.queue = {
                 running: true,
@@ -227,53 +257,32 @@ export class DesktopService extends EventEmitter {
             }
             return { queued: accounts.length }
         })
-        await this.advanceQueue()
+        await this.parallel.advance()
         if (source === '自动' && this.queue.items.every(i => i.status === 'failed'))
             throw Object.assign(new Error(this.queue.items[0].error), {
                 safeToRetry: this.queue.items.every(i => i.safeToRetry)
             })
         return result
     }
-    async advanceQueue() {
-        if (this.advancing || !this.queue?.running || this.stopping) return
-        this.advancing = true
-        try {
-            for (const item of this.queue.items) {
-                if (!this.queue.running || this.stopping) break
-                if (item.status !== 'pending') continue
-                if (
-                    this.queue.source === '自动' &&
-                    this.daily.completed(this.account(item.id).email, this.queue.mode, localDate(this.now()))
-                ) {
-                    item.status = 'skipped'
-                    continue
-                }
-                item.status = 'running'
-                this.queue.currentId = item.id
-                this.emit('change')
-                try {
-                    await this.startRun(this.queue.source, item.id, true)
-                    return // finishRun advances only after the task process exits.
-                } catch (error) {
-                    if (this.finishing) await this.finishing
-                    item.status = 'failed'
-                    item.safeToRetry = Boolean(error.safeToRetry)
-                    item.error = redact(error.message)
-                    this.accountErrors[item.id] = item.error
-                    if (this.queue.source === '自动') {
-                        const account = this.account(item.id)
-                        const run = { account: account.email, mode: this.queue.mode, date: localDate(this.now()) }
-                        if (error.safeToRetry) this.scheduler.attempts.delete(dayKey(run.account, run.mode, run.date))
-                        else this.scheduler.markAttempt(run)
-                    }
-                }
-            }
-            this.queue.running = false
-            this.queue.currentId = null
-        } finally {
-            this.advancing = false
-            this.emit('change')
+    createQueueLane(id) {
+        let runState = this.accountRuns.get(id)
+        if (!runState) {
+            runState = new RunState(path.join(this.dataDirectory, 'run-states', `${id}.json`))
+            this.accountRuns.set(id, runState)
         }
+        const lane = new DesktopService({
+            ...this.laneOptions,
+            now: this.now,
+            browserDetector: this.browserDetector,
+            runState,
+            daily: this.daily
+        })
+        lane.settings = this.settings
+        lane.scheduler = this.scheduler
+        lane.balances = this.balances
+        lane.accountErrors = this.accountErrors
+        lane.on('change', () => this.emit('change'))
+        return lane
     }
     reports() {
         return readReports(path.join(this.dataDirectory, 'reports'))
@@ -281,9 +290,10 @@ export class DesktopService extends EventEmitter {
     sessions(email = this.executionSettings.email) {
         return this.sessionReader().filter(session => session.email.toLowerCase() === email.toLowerCase())
     }
-    recordOutcome(reports = this.reports()) {
-        const run = this.runState.value
+    recordOutcome(reports = this.reports(), run = this.runState.value) {
         if (!run?.runId || !run.date || !run.mode) return
+        const saved = this.daily.value.days[dayKey(run.account, run.mode, run.date)]
+        if (saved?.runId !== run.runId && Date.parse(saved?.startedAt) >= Date.parse(run.startedAt)) return
         const report = matchingReport(run, reports)
         const complete = run.status === 'finished' && reportComplete(report)
         // Never overwrite a corrupt daily file automatically during recovery.
@@ -328,30 +338,7 @@ export class DesktopService extends EventEmitter {
             }
         })().finally(() => {
             this.finishing = null
-            if (this.queue?.running && this.runState.value?.status !== 'running') {
-                const item = this.queue.items.find(i => i.id === this.queue.currentId)
-                if (item?.status === 'running') {
-                    item.status = this.daily.completed(
-                        this.runState.value.account,
-                        this.runState.value.mode,
-                        this.runState.value.date
-                    )
-                        ? 'completed'
-                        : 'review'
-                }
-                if (!this.queue.items.some(i => i.status === 'pending')) {
-                    this.queue.running = false
-                    this.queue.currentId = null
-                } else
-                    setImmediate(
-                        () =>
-                            void this.advanceQueue().catch(error => {
-                                this.error = error.message
-                                this.queue.running = false
-                                this.emit('change')
-                            })
-                    )
-            }
+            this.emit('change')
         })
         return this.finishing
     }
@@ -380,9 +367,10 @@ export class DesktopService extends EventEmitter {
         this.pruneTimer = setInterval(() => this.logger.cleanup(), 86400000)
         void this.scheduler.tick()
     }
-    async exclusive(name, action, fromQueue = false) {
+    async exclusive(name, action) {
         if (this.needsMigration && !['migration', 'clearing'].includes(name)) throw new Error('请先补填原有账号邮箱')
-        if (this.queue?.running && !fromQueue && name !== 'stopping') throw new Error('任务队列正在运行，请先停止')
+        if (this.parallel.stopping && name !== 'stopping') throw new Error('任务正在停止，请稍后重试')
+        if (this.queue?.running && name !== 'stopping') throw new Error('任务队列正在运行，请先停止')
         if (this.stopping) throw new Error('应用正在退出')
         if (this.operation || this.loginChild || this.finishing)
             throw new Error('登录或其他操作正在进行，请先完成或取消')
@@ -402,7 +390,13 @@ export class DesktopService extends EventEmitter {
         }
     }
     async ensureIdle() {
-        if (this.runState.value?.status === 'running' || this.finishing) throw new Error('任务正在运行，请先停止')
+        if (
+            this.parallel.active.size ||
+            this.parallel.stopping ||
+            this.runState.value?.status === 'running' ||
+            this.finishing
+        )
+            throw new Error('任务正在运行，请先停止')
         if (!this.backend.endpoint) return
         const status = await this.backend.request('/status')
         if (status.state !== 'idle') throw new Error('任务正在运行，请先停止')
@@ -417,50 +411,47 @@ export class DesktopService extends EventEmitter {
         if (!this.browser.selected) throw new Error(this.browser.error)
         this.log(`使用 ${this.browser.selected.name}`)
     }
-    async startRun(source = '手动', accountId, fromQueue = false) {
+    async startRun(source = '手动', accountId) {
         let submitted = false
         let ownsBackend = false
         try {
-            return await this.exclusive(
-                'starting',
-                async () => {
-                    await this.ensureIdle()
-                    this.activeAccount = this.account(accountId)
-                    this.balance = this.balances[this.activeAccount.email.toLowerCase()] || null
-                    delete this.accountErrors[accountId]
-                    const sessions = this.sessions()
-                    const stored = sessions.filter(
-                        session =>
-                            session.email.toLowerCase() === this.executionSettings.email.toLowerCase() &&
-                            session.hasStorageState
-                    )
-                    if (!['mobile', 'desktop'].every(platform => stored.some(session => session.platform === platform)))
-                        throw new Error('请先完成手机和桌面会话登录')
-                    const runId = randomUUID()
-                    await this.requireBrowser()
-                    ownsBackend = true
-                    // Each run gets a fresh environment and correlation ID.
-                    await this.backend.close()
-                    this.backend.runId = runId
-                    await this.ensureBackend()
-                    this.runState.start(this.executionSettings.email, {
-                        date: localDate(this.now()),
-                        mode: this.settings.mode,
-                        runId
-                    })
-                    this.daily.record(this.runState.value, false)
-                    this.scheduler.markAttempt(this.runState.value)
-                    this.review = null
-                    this.error = null
-                    submitted = true
-                    this.lastStatus = { state: 'running', lastExit: null }
-                    const result = await this.backend.request('/start', 'POST', { accountIndex: 1 })
-                    this.scheduler.message = `${source}任务已启动；完成情况请查看运行结果`
-                    this.log(`${source}任务已启动`)
-                    return result
-                },
-                fromQueue
-            )
+            return await this.exclusive('starting', async () => {
+                await this.ensureIdle()
+                this.activeAccount = this.account(accountId)
+                this.runState = this.accountRuns.get(accountId) || this.primaryRunState
+                this.balance = this.balances[this.activeAccount.email.toLowerCase()] || null
+                delete this.accountErrors[accountId]
+                const sessions = this.sessions()
+                const stored = sessions.filter(
+                    session =>
+                        session.email.toLowerCase() === this.executionSettings.email.toLowerCase() &&
+                        session.hasStorageState
+                )
+                if (!['mobile', 'desktop'].every(platform => stored.some(session => session.platform === platform)))
+                    throw new Error('请先完成手机和桌面会话登录')
+                const runId = randomUUID()
+                await this.requireBrowser()
+                ownsBackend = true
+                // Each run gets a fresh environment and correlation ID.
+                await this.backend.close()
+                this.backend.runId = runId
+                await this.ensureBackend()
+                this.runState.start(this.executionSettings.email, {
+                    date: localDate(this.now()),
+                    mode: this.settings.mode,
+                    runId
+                })
+                this.daily.record(this.runState.value, false)
+                this.scheduler.markAttempt(this.runState.value)
+                this.review = null
+                this.error = null
+                submitted = true
+                this.lastStatus = { state: 'running', lastExit: null }
+                const result = await this.backend.request('/start', 'POST', { accountIndex: 1 })
+                this.scheduler.message = `${source}任务已启动；完成情况请查看运行结果`
+                this.log(`${source}任务已启动`)
+                return result
+            })
         } catch (error) {
             // Once /start was sent, an uncertain response must not cause a
             // second automatic run after a timeout or lost connection.
@@ -578,6 +569,7 @@ export class DesktopService extends EventEmitter {
                 if (['pending', 'running'].includes(item.status)) item.status = 'cancelled'
             this.emit('change')
         }
+        await this.parallel.stop()
         if (this.loginChild) return this.cancelLogin()
         // Cancel queue ownership immediately, then allow an in-flight start to
         // finish before stopping its newly created task process.
@@ -597,6 +589,7 @@ export class DesktopService extends EventEmitter {
             accounts: this.settings.accounts,
             mode: value.mode,
             browser: value.browser,
+            concurrency: value.concurrency,
             schedule: value.schedule,
             startOnLogin: value.startOnLogin
         })
@@ -745,7 +738,19 @@ export class DesktopService extends EventEmitter {
     accountSnapshot(account, allReports, allSessions, date) {
         const reports = allReports.filter(r => r.account?.toLowerCase() === account.email.toLowerCase())
         const sessions = allSessions.filter(s => s.email.toLowerCase() === account.email.toLowerCase())
-        const run = this.runState.value
+        const parallelRun = this.accountRuns.get(account.id)
+        const singleRun = this.runState.value
+        const accountRun =
+            parallelRun &&
+            !(
+                singleRun?.account === account.email.toLowerCase() &&
+                Date.parse(singleRun.startedAt) >= Date.parse(parallelRun.value?.startedAt || '')
+            )
+                ? parallelRun
+                : this.runState
+        const run = accountRun.value
+        const lane = this.parallel.services.get(account.id)
+        const review = run?.runId && lane?.backend.runId === run.runId ? lane.review : this.review
         const completedToday = this.daily.completed(account.email, this.settings.mode, date)
         const currentRun =
             run?.account === account.email.toLowerCase() && run.mode === this.settings.mode && run.date === date
@@ -759,13 +764,13 @@ export class DesktopService extends EventEmitter {
                     : 'pending'
         const automationMessage =
             this.daily.error ||
-            this.runState.error ||
+            accountRun.error ||
             (automationStatus === 'running'
                 ? '任务正在运行，结束后自动同步完成情况。'
                 : automationStatus === 'completed'
                   ? '当前账号和模式今日已完成，跨日后可自动运行。'
                   : automationStatus === 'review'
-                    ? (run?.account === account.email.toLowerCase() ? this.review : null) ||
+                    ? (run?.account === account.email.toLowerCase() ? review : null) ||
                       '本次运行已结束，完成情况尚未确认，请查看运行结果。'
                     : !this.settings.schedule.enabled
                       ? '自动运行已关闭，可手动开始任务。'
@@ -792,9 +797,9 @@ export class DesktopService extends EventEmitter {
             },
             automation: { date, completedToday, status: automationStatus, message: automationMessage },
             error: this.accountErrors[account.id] || null,
-            review: run?.account === account.email.toLowerCase() ? this.review : null,
+            review: run?.account === account.email.toLowerCase() ? review : null,
             interruption:
-                this.runState.isInterrupted(account.email) ||
+                accountRun.isInterrupted(account.email) ||
                 this.daily.value.days[dayKey(account.email, this.settings.mode, date)]?.run?.status === 'interrupted'
                     ? interruptionMessage
                     : null
@@ -831,6 +836,16 @@ export class DesktopService extends EventEmitter {
                     this.daily.record(previous, true)
             }
         }
+        for (const state of this.accountRuns.values()) {
+            const previous = state.value
+            if (
+                previous?.status === 'finished' &&
+                !this.daily.error &&
+                !this.daily.completed(previous.account, previous.mode, previous.date) &&
+                reportComplete(matchingReport(previous, reports))
+            )
+                this.recordOutcome(reports, previous)
+        }
         const date = localDate(this.now())
         return {
             version: this.version,
@@ -849,7 +864,15 @@ export class DesktopService extends EventEmitter {
                 : this.loginChild
                   ? 'login'
                   : this.operation ||
-                    (this.finishing ? 'stopping' : this.backend.endpoint ? this.lastStatus.state : 'sleeping'),
+                    (this.parallel.stopping
+                        ? 'stopping'
+                        : this.queue?.running
+                          ? 'running'
+                          : this.finishing
+                            ? 'stopping'
+                            : this.backend.endpoint
+                              ? this.lastStatus.state
+                              : 'sleeping'),
             error: redact(this.error || this.daily.error || this.runState.error || '') || null,
             lastExit: this.lastStatus?.lastExit || null,
             reports
@@ -881,6 +904,7 @@ export class DesktopService extends EventEmitter {
                 'desktop.json.bak',
                 'schedule-state.json',
                 'run-state.json',
+                'run-states',
                 'balance.json',
                 'balances.json',
                 'account-migration.json',
@@ -899,12 +923,15 @@ export class DesktopService extends EventEmitter {
             this.daily.clear()
             this.scheduler.attempts.clear()
             this.review = null
+            this.runState = this.primaryRunState
             this.runState.error = null
             this.lastStatus = { state: 'idle', lastExit: null }
             this.runState.value = null
             this.balance = null
             this.balances = {}
             this.queue = null
+            this.accountRuns.clear()
+            this.parallel.services.clear()
             this.accountErrors = {}
             this.activeAccount = null
             this.balanceError = null
@@ -924,6 +951,7 @@ export class DesktopService extends EventEmitter {
         clearInterval(this.pruneTimer)
         if (this.scanChild) await killTree(this.scanChild.pid)
         await this.activeOperation
+        await this.parallel.stop(true)
         await this.cancelLogin()
         if (this.backend.endpoint) {
             try {

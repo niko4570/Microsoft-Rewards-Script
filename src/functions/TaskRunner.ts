@@ -396,7 +396,8 @@ export class TaskRunner {
                     reason: '活动处理器已关闭'
                 })
             }
-            const balance = this.bot.userData.currentPoints
+            const balance = await this.bot.browser.func.getCurrentPoints()
+            this.bot.userData.currentPoints = balance
             if (search) await this.bot.activities.doSearchOnBing(fresh, this.bot.mainMobilePage)
             else await this.bot.activities.doUrlReward(fresh)
             const snapshot = await this.refresh()

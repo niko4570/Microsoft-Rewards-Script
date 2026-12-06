@@ -52,31 +52,54 @@ function getDb(sessionPath: string): DatabaseSync {
     } catch {}
 
     const dbPath = path.join(dir, 'sessions.db')
-    db = new DatabaseSync(dbPath)
+    const database = new DatabaseSync(dbPath)
     try {
         fs.chmodSync(dbPath, 0o600)
     } catch {}
 
-    db.exec('PRAGMA journal_mode = WAL')
-    db.exec('PRAGMA busy_timeout = 5000')
-    db.exec('PRAGMA synchronous = NORMAL')
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS sessions (
-            email         TEXT NOT NULL,
-            platform      TEXT NOT NULL,
-            storage_state TEXT,
-            fingerprint   TEXT,
-            updated_at    INTEGER NOT NULL,
-            PRIMARY KEY (email, platform)
-        )
-    `)
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS account_metadata (
-            email           TEXT PRIMARY KEY COLLATE NOCASE,
-            resolved_region TEXT,
-            updated_at      INTEGER NOT NULL
-        )
-    `)
+    const deadline = performance.now() + 5000
+    const pause = new Int32Array(new SharedArrayBuffer(4))
+    try {
+        for (;;) {
+            try {
+                // Configure waiting before journal/schema operations. SQLite can still
+                // return BUSY immediately for a journal-mode transition, so retry
+                // initialization only, within the same bounded deadline.
+                database.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.ceil(deadline - performance.now()))}`)
+                database.exec('PRAGMA journal_mode = WAL')
+                database.exec('PRAGMA synchronous = NORMAL')
+                database.exec(`
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        email         TEXT NOT NULL,
+                        platform      TEXT NOT NULL,
+                        storage_state TEXT,
+                        fingerprint   TEXT,
+                        updated_at    INTEGER NOT NULL,
+                        PRIMARY KEY (email, platform)
+                    )
+                `)
+                database.exec(`
+                    CREATE TABLE IF NOT EXISTS account_metadata (
+                        email           TEXT PRIMARY KEY COLLATE NOCASE,
+                        resolved_region TEXT,
+                        updated_at      INTEGER NOT NULL
+                    )
+                `)
+                database.exec('PRAGMA busy_timeout = 5000')
+                break
+            } catch (error) {
+                const code = (error as { errcode?: number }).errcode
+                const remaining = deadline - performance.now()
+                if (code === undefined || ![5, 6].includes(code & 0xff) || remaining <= 0) throw error
+                Atomics.wait(pause, 0, 0, Math.min(25, remaining))
+            }
+        }
+    } catch (error) {
+        database.close()
+        throw error
+    }
+    // Publish only a fully initialized connection; a failed attempt must be retryable.
+    db = database
 
     return db
 }
@@ -176,7 +199,10 @@ export function closeSessionStore(): void {
     if (!db) return
     try {
         db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-        db.close()
     } catch {}
-    db = null
+    try {
+        db.close()
+    } finally {
+        db = null
+    }
 }
