@@ -15,6 +15,12 @@ on:
             release-plan:
                 required: true
                 type: string
+            reuse-digest:
+                type: string
+                default: ''
+            reuse-source:
+                type: string
+                default: ''
 
 permissions:
     contents: read
@@ -29,6 +35,7 @@ jobs:
             - uses: actions/checkout@v4
               with:
                   ref: ${{ inputs.ref }}
+                  fetch-depth: 0
             - uses: actions/setup-node@v4
               with:
                   node-version: '24'
@@ -50,7 +57,50 @@ jobs:
                   test "$RELEASE_TAG" = "v$EXPECTED_VERSION"
                   test "$(git ls-remote origin refs/heads/v4 | cut -f1)" = "$(git rev-parse HEAD)"
                   echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+            - name: Verify existing image or require a new version tag
+              id: image-tag
+              shell: bash
+              env:
+                  REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  RELEASE_VERSION: ${{ inputs.version }}
+                  REUSE_DIGEST: ${{ inputs.reuse-digest }}
+                  REUSE_SOURCE: ${{ inputs.reuse-source }}
+              run: |
+                  set -euo pipefail
+                  if [[ -n "$REUSE_DIGEST" || -n "$REUSE_SOURCE" ]]; then
+                    [[ "$REUSE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+                    [[ "$REUSE_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+                    git merge-base --is-ancestor "$REUSE_SOURCE" HEAD
+                    # Allow only the README and the two publisher definitions to differ.
+                    # Do not reuse an image after any other source or build input changes.
+                    git diff --exit-code "$REUSE_SOURCE" HEAD -- . \
+                      ':(exclude,top)README.md' \
+                      ':(exclude,top).github/workflows/release-v4.yml' \
+                      ':(exclude,top).github/workflows/docker-publish.yml'
+                  fi
+
+                  image_path="${IMAGE#ghcr.io/}"
+                  token="$(curl --connect-timeout 10 --max-time 30 --fail --silent --show-error --user "$GITHUB_ACTOR:$REGISTRY_TOKEN" \
+                    --get --data-urlencode "scope=repository:$image_path:pull" https://ghcr.io/token | jq -er '.token // .access_token')"
+                  headers="$(mktemp)"
+                  trap 'rm -f "$headers"' EXIT
+                  status="$(curl --connect-timeout 10 --max-time 30 --silent --show-error --head --dump-header "$headers" --output /dev/null \
+                    --write-out '%{http_code}' --header "Authorization: Bearer $token" \
+                    --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+                    "https://ghcr.io/v2/$image_path/manifests/$RELEASE_VERSION")"
+                  if [[ -n "$REUSE_DIGEST" ]]; then
+                    actual="$(awk 'tolower($1) == "docker-content-digest:" { gsub(/\r/, "", $2); print $2 }' "$headers")"
+                    if [[ "$status" != 200 || "$actual" != "$REUSE_DIGEST" ]]; then
+                      echo "::error::The current version tag does not match the approved Docker digest."
+                      exit 1
+                    fi
+                    printf 'digest=%s\n' "$actual" >> "$GITHUB_OUTPUT"
+                  elif [[ "$status" != 404 ]]; then
+                    echo "::error::Refusing to push Docker version $RELEASE_VERSION: registry status $status (expected 404 for a new version)."
+                    exit 1
+                  fi
             - uses: docker/setup-qemu-action@v3
+              if: steps.image-tag.outputs.digest == ''
             - uses: docker/setup-buildx-action@v3
             - uses: docker/login-action@v3
               with:
@@ -58,6 +108,8 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
             - name: Build and push versioned image
+              id: build
+              if: steps.image-tag.outputs.digest == ''
               uses: docker/build-push-action@v5
               with:
                   context: .
@@ -69,11 +121,12 @@ jobs:
             - name: Promote tested image while v4 still matches
               shell: bash
               env:
-                  RELEASE_VERSION: ${{ inputs.version }}
+                  IMAGE_DIGEST: ${{ steps.image-tag.outputs.digest || steps.build.outputs.digest }}
               run: |
                   set -euo pipefail
+                  [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
                   test "$(git ls-remote origin refs/heads/v4 | cut -f1)" = "$(git rev-parse HEAD)"
-                  docker buildx imagetools create --tag "$IMAGE:4" --tag "$IMAGE:latest" "$IMAGE:$RELEASE_VERSION"
+                  docker buildx imagetools create --tag "$IMAGE:4" --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
             - name: Corresponding source with effective build versions
               run: node scripts/release/source-archive.mjs release/rewards-script-source.zip
             - name: Publish script release after image succeeds
@@ -83,6 +136,7 @@ jobs:
                   target_commitish: ${{ inputs.ref }}
                   name: ${{ inputs.tag }}
                   generate_release_notes: true
+                  body: ${{ inputs.reuse-digest != '' && format('Reused the existing Docker image at {0}, originally built from {1}. The source archive is from this release run.', inputs.reuse-digest, inputs.reuse-source) || '' }}
                   make_latest: false
                   fail_on_unmatched_files: true
                   files: |

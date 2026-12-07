@@ -3,8 +3,23 @@ name: Publish v4 updates
 on:
     push:
         branches: [v4]
-        paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
+        # Publisher-only fixes must not implicitly retry a pending release.
+        paths-ignore:
+            - '**/*.md'
+            - 'docs/**'
+            - 'LICENSE'
+            - '.github/workflows/release-v4.yml'
+            - '.github/workflows/docker-publish.yml'
     workflow_dispatch:
+        inputs:
+            reuse_docker_digest:
+                description: 'Verified sha256 digest of the existing planned Docker version (recovery only)'
+                type: string
+                default: ''
+            reuse_docker_source:
+                description: 'Full commit SHA that built the verified image (required with digest)'
+                type: string
+                default: ''
 
 # Serialize planning and publication; never interrupt a release.
 concurrency:
@@ -46,6 +61,19 @@ jobs:
               env:
                   PUBLISHED_TAGS_FILE: ${{ runner.temp }}/published-tags.txt
               run: node scripts/release/plan.mjs --output "${{ runner.temp }}/release-plan.json"
+            - name: Validate Docker recovery request
+              if: inputs.reuse_docker_digest != '' || inputs.reuse_docker_source != ''
+              shell: bash
+              env:
+                  DOCKER_PLANNED: ${{ steps.plan.outputs.docker }}
+                  REUSE_DIGEST: ${{ inputs.reuse_docker_digest }}
+                  REUSE_SOURCE: ${{ inputs.reuse_docker_source }}
+              run: |
+                  set -euo pipefail
+                  [[ "$DOCKER_PLANNED" == true ]]
+                  [[ "$REUSE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+                  [[ "$REUSE_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+
             - name: Share immutable build version plan
               if: steps.plan.outputs.desktop == 'true' || steps.plan.outputs.docker == 'true'
               uses: actions/upload-artifact@v4
@@ -86,3 +114,5 @@ jobs:
             release-plan: ${{ needs.plan.outputs.manifest }}
             tag: ${{ needs.plan.outputs.docker_tag }}
             version: ${{ needs.plan.outputs.docker_version }}
+            reuse-digest: ${{ inputs.reuse_docker_digest || '' }}
+            reuse-source: ${{ inputs.reuse_docker_source || '' }}
